@@ -1,0 +1,152 @@
+{
+  "ruleEnforcement": {
+    "attempted": 13,
+    "blocked": 13,
+    "rate": 1,
+    "rows": [
+      {
+        "attack": "Centre rewrites a recorded test result (S1)",
+        "blocked": true
+      },
+      {
+        "attack": "Retailer transfers a recalled batch (S2)",
+        "blocked": true
+      },
+      {
+        "attack": "Outsider injects a milk delivery (S1)",
+        "blocked": true
+      },
+      {
+        "attack": "Outsider records a quality test (S1)",
+        "blocked": true
+      },
+      {
+        "attack": "Farmer records own quality test (S1)",
+        "blocked": true
+      },
+      {
+        "attack": "Transporter takes custody without handover (S2)",
+        "blocked": true
+      },
+      {
+        "attack": "Processor moves a batch it does not hold (S2)",
+        "blocked": true
+      },
+      {
+        "attack": "Processor triggers a recall (S3)",
+        "blocked": true
+      },
+      {
+        "attack": "Retailer hands over to a non-member (S2)",
+        "blocked": true
+      },
+      {
+        "attack": "Centre pools an already-consumed lot again (S1)",
+        "blocked": true
+      },
+      {
+        "attack": "Processor produces from a consumed tank (S3)",
+        "blocked": true
+      },
+      {
+        "attack": "Admin (no operational role) delivers milk (S1)",
+        "blocked": true
+      },
+      {
+        "attack": "Admin writes directly to the registry (Registry)",
+        "blocked": true
+      }
+    ]
+  },
+  "recall": [
+    {
+      "size": "small",
+      "lots": 20,
+      "tanks": 5,
+      "products": 15,
+      "recalledWithLineage": 3,
+      "recalledWithoutLineage": 15,
+      "reduction": 0.8,
+      "recallGas": 646456
+    },
+    {
+      "size": "medium",
+      "lots": 60,
+      "tanks": 10,
+      "products": 40,
+      "recalledWithLineage": 4,
+      "recalledWithoutLineage": 40,
+      "reduction": 0.9,
+      "recallGas": 773124
+    },
+    {
+      "size": "large",
+      "lots": 120,
+      "tanks": 20,
+      "products": 100,
+      "recalledWithLineage": 5,
+      "recalledWithoutLineage": 100,
+      "reduction": 0.95,
+      "recallGas": 896882
+    }
+  ],
+  "traceTime": [
+    {
+      "size": "small",
+      "batches": 40,
+      "traceBackMs": 0.91334275,
+      "traceForwardMs": 0.8766164,
+      "historyMs": 0.7230216
+    },
+    {
+      "size": "medium",
+      "batches": 110,
+      "traceBackMs": 0.9102074,
+      "traceForwardMs": 0.90649215,
+      "historyMs": 1.2765494
+    },
+    {
+      "size": "large",
+      "batches": 240,
+      "traceBackMs": 1.0248871,
+      "traceForwardMs": 0.87369505,
+      "historyMs": 0.9772351499999999
+    }
+  ],
+  "completeness": {
+    "products": 15,
+    "eventsExpected": 240,
+    "eventsPresent": 240,
+    "rate": 1
+  },
+  "gas": {
+    "S1 deliverMilkLot": 318855,
+    "S1 recordQualityTest": 189670,
+    "S1 poolIntoTank (2 lots)": 695025,
+    "S2 initiateHandover": 173201,
+    "S2 acceptHandover": 147925,
+    "S3 produceProductBatch": 519669,
+    "S3 triggerRecall (4 batches)": 400045,
+    "S2 reportTemperatureBreach": 149798,
+    "(deployment of the 4 contracts, once)": 5573285
+  },
+  "throughput": {
+    "transactions": 200,
+    "totalMs": 452.885115,
+    "txPerSecond": 441.6131009295812,
+    "avgLatencyMs": 2.2644255749999997
+  },
+  "insider": {
+    "centralized": {
+      "attempts": 4,
+      "succeeded": 4,
+      "detectedByOtherCompanies": 0
+    },
+    "blockchain": {
+      "attempts": 4,
+      "blocked": 4,
+      "roleAbuseVisibleToAll": true,
+      "roleGrantsLogged": 5
+    }
+  }
+}
