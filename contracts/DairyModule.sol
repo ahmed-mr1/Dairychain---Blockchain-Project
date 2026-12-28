@@ -3,15 +3,10 @@ pragma solidity ^0.8.24;
 
 import "./DairyRegistry.sol";
 
-/**
- * @title DairyModule - common base of the three business smart contracts (S1, S2, S3)
- * @notice Gives each contract a link to the shared DairyRegistry, a role check and the
- *         error names used when a rule is broken.
- */
+/// Common base of the business contracts: link to the registry, role check, errors.
 abstract contract DairyModule {
     DairyRegistry public immutable registry;
 
-    // Errors shared by S1, S2, S3 (a transaction that breaks a rule is reverted with one of these)
     error AccessControlUnauthorizedAccount(address account, bytes32 neededRole);
     error NotCustodian(uint256 id);
     error NotPendingReceiver(uint256 id);
@@ -28,7 +23,6 @@ abstract contract DairyModule {
         registry = _registry;
     }
 
-    /// The caller (msg.sender = the signer of the transaction) must hold `role` in the registry.
     modifier onlyRole(bytes32 role) {
         if (!registry.hasRole(role, msg.sender)) revert AccessControlUnauthorizedAccount(msg.sender, role);
         _;

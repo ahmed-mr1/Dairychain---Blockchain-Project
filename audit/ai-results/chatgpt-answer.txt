@@ -1,0 +1,144 @@
+DairyChain Smart Contract Security Audit
+Scope: MilkCollection (S1) and ColdChain (S2)
+Solidity: 0.8.24
+Access control: OpenZeppelin 5 AccessControl
+
+I identified three issues worth addressing: two in ColdChain and one related to handover lifecycle management. The existing protections against duplicate pooling, unauthorized receivers, expired handovers, and receiver-side sabotage are correctly implemented.
+1. Findings
+S2-01 — Handover cannot be cancelled
+Medium
+ ColdChain.sol · initiateHandover()
+
+Threat
+
+Once a holder initiates a handover, pendingCustodian is set. However, there is no function to cancel the handover or correct an incorrectly selected receiver.
+
+The batch can become permanently locked if the receiver refuses to accept it.
+
+Attack scenario
+1. A transporter holds a milk tank.
+2. The transporter accidentally initiates a handover to the wrong participant.
+3. The selected participant refuses to accept it.
+4. The transporter cannot initiate another handover because pendingCustodian is no longer zero.
+5. The tank remains stuck indefinitely.
+Correction
+
+Add a cancellation function:
+function cancelHandover(uint256 id) external exists(id) {
+    DairyRegistry.Batch memory b = _batch(id);
+
+    if (b.custodian != msg.sender) revert NotCustodian(id);
+    if (b.pendingCustodian == address(0)) revert InvalidInput();
+
+    registry.setPendingCustodian(id, address(0));
+}
+
+
+The current holder should be able to cancel a pending handover without changing ownership.
+S2-02 — Revoked participants can still accept pending handovers
+Medium
+ ColdChain.sol · acceptHandover()
+
+Threat
+
+The contract checks whether a receiver is an authorized participant when the handover is initiated.
+
+However, it does not verify the receiver's membership again when the handover is accepted.
+
+Consequently, an account whose operational role has been revoked can still receive custody of a batch.
+
+Attack scenario
+1. A transporter initiates a handover to a processor.
+2. The processor subsequently loses its PROCESSOR_ROLE.
+3. The processor calls acceptHandover().
+4. The transaction succeeds because the contract only checks whether the caller matches pendingCustodian.
+5. The former participant obtains custody despite no longer being authorized.
+Correction
+
+Add this validation to acceptHandover():
+if (!_isParticipant(msg.sender)) revert ReceiverNotParticipant(msg.sender);
+
+
+Place it immediately after:
+if (b.pendingCustodian != msg.sender) revert NotPendingReceiver(id);
+
+
+This ensures that the receiver remains an authorized participant at the moment custody changes.
+S2-03 — Temperature breach reports accept empty evidence
+Low
+ ColdChain.sol · reportTemperatureBreach()
+
+Threat
+
+The contract allows the current holder to quarantine a batch without providing a valid evidence hash.
+
+Although the function accepts evidenceHash, it never checks whether the value is zero.
+
+This weakens the reliability of the audit trail because a batch can be permanently quarantined without referencing any supporting evidence.
+
+Attack scenario
+1. A transporter holds an active milk tank.
+2. The transporter calls reportTemperatureBreach().
+3. The transporter supplies bytes32(0) as the evidence hash.
+4. The transaction succeeds.
+5. The tank becomes permanently quarantined without a valid evidence reference.
+Correction
+
+Add the following validation:
+if (evidenceHash == bytes32(0)) revert InvalidInput();
+
+
+Place it after the existing status validation:
+if (b.status != DairyRegistry.Status.Active) revert InvalidStatus(id, b.status);
+
+
+Note that this validates the existence of an evidence reference, not the authenticity of the underlying temperature measurements.
+2. Correctly implemented security protections
+The following protections are already present and should be retained.
+S1 — MilkCollection
+Protection	Implementation	Assessment
+Farmer authorization	onlyRole(FARMER_ROLE)	Protected
+Farm certification	Requires a nonzero certificate	Protected
+Herd ownership	Checks herd.farm == msg.sender	Protected
+Infected herd prevention	Rejects infected herds	Protected
+Antibiotic withdrawal	Checks withdrawalUntil	Protected
+Feed lot validation	Checks kind, ownership and status	Protected
+Duplicate feed lots	Rejects duplicate IDs	Protected
+Quality testing	Only designated centre can test its pending deliveries	Protected
+Quality test modification	Status must be Pending	Protected
+Duplicate pooling	Rejects duplicate milk lot IDs	Protected
+Pooling authorization	Requires centre custody and Active status	Protected
+S2 — ColdChain
+Protection	Implementation	Assessment
+Handover initiation	Requires current custody	Protected
+Receiver validation	Requires an operational participant	Protected
+Self-transfer prevention	Rejects to == msg.sender	Protected
+Concurrent handovers	Rejects existing pending handovers	Protected
+Expired batch prevention	Checks expiry at initiation and acceptance	Protected
+Receiver confirmation	Only the designated receiver can accept	Protected
+Temperature breach authorization	Only current holder can report	Protected
+Repeated breach reporting	Only Active batches can be quarantined	Protected
+Additional protection — DairyRegistry
+Although outside the audit scope, these protections are particularly relevant:
+- Only registered business modules can modify the registry.
+- Module registration is permanently locked after initialization.
+- Operational roles cannot be granted to an account holding DEFAULT_ADMIN_ROLE through the overridden grantRole().
+- Batch existence is checked before registry operations.
+3. Final assessment
+Audit summary
+2
+Medium findings
+
+1
+Low finding
+
+
+Overall conclusion
+
+The two contracts implement a reasonable permissioned supply-chain workflow. The core authorization checks and batch-state validations are generally sound.
+
+The most important improvement is the handover lifecycle: it needs cancellation functionality and membership revalidation when custody is accepted.
+
+The temperature breach mechanism should also require a nonzero evidence reference.
+
+Recommendation: Address S2-01 and S2-02 before deployment. Then add S2-03 to strengthen the traceability and accountability of cold-chain incidents.

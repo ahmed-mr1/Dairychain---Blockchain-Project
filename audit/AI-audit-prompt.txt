@@ -1,0 +1,586 @@
+You are a smart contract security auditor. Audit the Solidity code below (Solidity 0.8.24, OpenZeppelin 5 AccessControl).
+
+Context: DairyChain is a permissioned blockchain shared by independent dairy companies: feed suppliers, farms, a collection centre, a transporter, a processor, a retailer, a veterinarian and a food-safety inspector. DairyRegistry stores the batches (feed lots, milk lots, tanks, products) and can only be written by the business contracts registered at deployment. FarmHealth manages herds, veterinary treatments and disease tests. FeedSupply registers feed lots. Every participant has a role; the admin account only admits members.
+
+Audit scope: MilkCollection (S1) and ColdChain (S2). The other files are given for context.
+
+For each problem you find, give:
+1. ID, contract and function
+2. The threat, in one or two sentences
+3. Severity: High, Medium, Low or Informational
+4. A concrete attack scenario (who does what, and what happens)
+5. The corrected code (only the lines that change)
+
+Then give a short list of things that are correctly protected. Do not list generic advice that does not apply to this code.
+
+
+===== MilkCollection.sol =====
+```solidity
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import "./DairyModule.sol";
+import "./FarmHealth.sol";
+
+/**
+ * @title S1 - MilkCollection
+ * @notice From the farm to the collection centre: farm certification, milk delivery
+ *         (with the herd and the feed lots used), quality test and pooling into tanks.
+ */
+contract MilkCollection is DairyModule {
+    FarmHealth public immutable farmHealth;
+
+    mapping(uint256 => uint256) public herdOfLot;
+    mapping(uint256 => uint256[]) private lotsOfHerd;
+
+    error HerdNotOwned(uint256 herdId);
+    error HerdInfected(uint256 herdId);
+    error WithdrawalPeriod(uint256 herdId, uint256 until);
+
+    constructor(DairyRegistry _registry, FarmHealth _farmHealth) DairyModule(_registry) {
+        farmHealth = _farmHealth;
+    }
+
+    /// Inspector registers a farm's health certificate (hash of the document).
+    function certifyFarm(address farmer, bytes32 certHash) external onlyRole(registry.INSPECTOR_ROLE()) {
+        if (!registry.hasRole(registry.FARMER_ROLE(), farmer) || certHash == bytes32(0)) revert InvalidInput();
+        registry.setFarmCertificate(farmer, certHash);
+    }
+
+    /// Farmer declares a milk delivery from one herd, fed with the given feed lots.
+    /// Refused if the herd is under a withdrawal period or infected, or if a feed lot
+    /// was recalled.
+    function deliverMilkLot(uint256 litres, address centre, uint256 herdId, uint256[] calldata feedLotIds)
+        external onlyRole(registry.FARMER_ROLE()) returns (uint256 id)
+    {
+        if (registry.farmCertificate(msg.sender) == bytes32(0)) revert FarmNotCertified(msg.sender);
+        if (litres == 0 || !registry.hasRole(registry.CENTRE_ROLE(), centre)) revert InvalidInput();
+
+        FarmHealth.Herd memory herd = farmHealth.getHerd(herdId);
+        if (herd.farm != msg.sender) revert HerdNotOwned(herdId);
+        if (herd.infected) revert HerdInfected(herdId);
+        if (block.timestamp < herd.withdrawalUntil) revert WithdrawalPeriod(herdId, herd.withdrawalUntil);
+
+        for (uint256 i = 0; i < feedLotIds.length; i++) {
+            uint256 fid = feedLotIds[i];
+            for (uint256 j = 0; j < i; j++) {
+                if (feedLotIds[j] == fid) revert InvalidInput();
+            }
+            if (fid == 0 || fid > registry.batchCount()) revert DairyRegistry.UnknownBatch(fid);
+            DairyRegistry.Batch memory feed = _batch(fid);
+            if (feed.kind != DairyRegistry.Kind.FEED_LOT) revert WrongKind(fid);
+            if (feed.custodian != msg.sender) revert NotCustodian(fid);
+            if (feed.status != DairyRegistry.Status.Active) revert InvalidStatus(fid, feed.status);
+        }
+
+        id = registry.createBatch(DairyRegistry.Kind.MILK_LOT, "RAW_MILK", litres, 0, msg.sender);
+        registry.setStatus(id, DairyRegistry.Status.Pending);
+        registry.setPendingCustodian(id, centre);
+        registry.log(id, DairyRegistry.Action.Delivered, msg.sender, bytes32(herdId));
+
+        for (uint256 i = 0; i < feedLotIds.length; i++) {
+            registry.link(feedLotIds[i], id);
+            registry.log(feedLotIds[i], DairyRegistry.Action.FeedUsed, msg.sender, bytes32(id));
+        }
+        herdOfLot[id] = herdId;
+        lotsOfHerd[herdId].push(id);
+    }
+
+    /// Centre records the quality test. Written once, never changed.
+    function recordQualityTest(uint256 lotId, bool passed, bytes32 reportHash)
+        external onlyRole(registry.CENTRE_ROLE()) exists(lotId)
+    {
+        DairyRegistry.Batch memory b = _batch(lotId);
+        if (b.kind != DairyRegistry.Kind.MILK_LOT) revert WrongKind(lotId);
+        if (b.status != DairyRegistry.Status.Pending) revert InvalidStatus(lotId, b.status);
+        if (b.pendingCustodian != msg.sender) revert NotPendingReceiver(lotId);
+        if (reportHash == bytes32(0)) revert InvalidInput();
+
+        registry.setQualityHash(lotId, reportHash);
+        registry.setCustodian(lotId, msg.sender);
+        registry.setStatus(lotId, passed ? DairyRegistry.Status.Active : DairyRegistry.Status.Rejected);
+        registry.log(lotId, passed ? DairyRegistry.Action.TestPassed : DairyRegistry.Action.TestFailed, msg.sender, reportHash);
+    }
+
+    /// Centre pools accepted lots into one tank.
+    function poolIntoTank(uint256[] calldata lotIds)
+        external onlyRole(registry.CENTRE_ROLE()) returns (uint256 tankId)
+    {
+        if (lotIds.length == 0) revert InvalidInput();
+        uint256 total;
+        for (uint256 i = 0; i < lotIds.length; i++) {
+            uint256 lid = lotIds[i];
+            // Audit fix T1: the same lot cannot be listed twice
+            for (uint256 j = 0; j < i; j++) {
+                if (lotIds[j] == lid) revert InvalidInput();
+            }
+            if (lid == 0 || lid > registry.batchCount()) revert DairyRegistry.UnknownBatch(lid);
+            DairyRegistry.Batch memory lot = _batch(lid);
+            if (lot.kind != DairyRegistry.Kind.MILK_LOT) revert WrongKind(lid);
+            if (lot.custodian != msg.sender) revert NotCustodian(lid);
+            if (lot.status != DairyRegistry.Status.Active) revert InvalidStatus(lid, lot.status);
+            total += lot.quantity;
+        }
+
+        tankId = registry.createBatch(DairyRegistry.Kind.TANK, "RAW_MILK", total, 0, msg.sender);
+        registry.setRemaining(tankId, total);
+
+        for (uint256 i = 0; i < lotIds.length; i++) {
+            uint256 lid = lotIds[i];
+            registry.link(lid, tankId);
+            registry.setStatus(lid, DairyRegistry.Status.Consumed);
+            registry.log(lid, DairyRegistry.Action.Pooled, msg.sender, bytes32(tankId));
+        }
+        registry.log(tankId, DairyRegistry.Action.Pooled, msg.sender, bytes32(lotIds.length));
+    }
+
+    function getLotsOfHerd(uint256 herdId) external view returns (uint256[] memory) {
+        return lotsOfHerd[herdId];
+    }
+}
+
+```
+
+===== ColdChain.sol =====
+```solidity
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import "./DairyModule.sol";
+
+/**
+ * @title S2 - ColdChain
+ * @notice Custody of every batch (feed lots, milk, tanks, products): two-signature
+ *         handovers between members, and temperature-breach reports.
+ */
+contract ColdChain is DairyModule {
+    event TemperatureBreachReported(uint256 indexed id, address indexed reporter, int256 maxTempTenths, bytes32 evidenceHash);
+
+    constructor(DairyRegistry _registry) DairyModule(_registry) {}
+
+    /// Step 1: the holder names the receiver.
+    function initiateHandover(uint256 id, address to) external exists(id) {
+        DairyRegistry.Batch memory b = _batch(id);
+        if (b.custodian != msg.sender) revert NotCustodian(id);
+        if (b.status != DairyRegistry.Status.Active) revert InvalidStatus(id, b.status);
+        if (b.pendingCustodian != address(0)) revert HandoverInProgress(id);
+        if (b.expiry != 0 && block.timestamp > b.expiry) revert BatchExpired(id);
+        if (!_isParticipant(to) || to == msg.sender) revert ReceiverNotParticipant(to);
+
+        registry.setPendingCustodian(id, to);
+        registry.log(id, DairyRegistry.Action.HandoverInitiated, msg.sender, bytes32(uint256(uint160(to))));
+    }
+
+    /// Step 2: the receiver confirms it received the batch.
+    function acceptHandover(uint256 id) external exists(id) {
+        DairyRegistry.Batch memory b = _batch(id);
+        if (b.pendingCustodian != msg.sender) revert NotPendingReceiver(id);
+        if (b.status != DairyRegistry.Status.Active) revert InvalidStatus(id, b.status);
+        // Audit fix T3: an expired batch cannot be accepted
+        if (b.expiry != 0 && block.timestamp > b.expiry) revert BatchExpired(id);
+
+        registry.setCustodian(id, msg.sender);
+        registry.log(id, DairyRegistry.Action.HandoverAccepted, msg.sender, bytes32(uint256(uint160(b.custodian))));
+    }
+
+    /// The holder reports a cold-chain breach. The batch is quarantined permanently.
+    function reportTemperatureBreach(uint256 id, int256 maxTempTenths, bytes32 evidenceHash) external exists(id) {
+        DairyRegistry.Batch memory b = _batch(id);
+        // Audit fix T4: only the holder can report (no sabotage by a receiver)
+        if (b.custodian != msg.sender) revert NotCustodian(id);
+        if (b.status != DairyRegistry.Status.Active) revert InvalidStatus(id, b.status);
+
+        registry.setStatus(id, DairyRegistry.Status.Quarantined);
+        registry.log(id, DairyRegistry.Action.TemperatureBreach, msg.sender, evidenceHash);
+        emit TemperatureBreachReported(id, msg.sender, maxTempTenths, evidenceHash);
+    }
+
+    function _isParticipant(address a) internal view returns (bool) {
+        return registry.hasRole(registry.FARMER_ROLE(), a) || registry.hasRole(registry.CENTRE_ROLE(), a) ||
+               registry.hasRole(registry.TRANSPORTER_ROLE(), a) || registry.hasRole(registry.PROCESSOR_ROLE(), a) ||
+               registry.hasRole(registry.RETAILER_ROLE(), a);
+    }
+}
+
+```
+
+===== DairyRegistry.sol =====
+```solidity
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import "@openzeppelin/contracts/access/AccessControl.sol";
+
+/**
+ * @title DairyRegistry - shared ledger of DairyChain
+ * @notice Stores the batches (feed lots, milk lots, tanks, products), the roles of the
+ *         participants, the history of each batch and the links between batches.
+ *         Only the business contracts registered at deployment can write to it.
+ *         Anyone can read it.
+ */
+contract DairyRegistry is AccessControl {
+    // Roles
+    bytes32 public constant FARMER_ROLE        = keccak256("FARMER_ROLE");
+    bytes32 public constant CENTRE_ROLE        = keccak256("CENTRE_ROLE");
+    bytes32 public constant TRANSPORTER_ROLE   = keccak256("TRANSPORTER_ROLE");
+    bytes32 public constant PROCESSOR_ROLE     = keccak256("PROCESSOR_ROLE");
+    bytes32 public constant RETAILER_ROLE      = keccak256("RETAILER_ROLE");
+    bytes32 public constant INSPECTOR_ROLE     = keccak256("INSPECTOR_ROLE");
+    bytes32 public constant FEED_SUPPLIER_ROLE = keccak256("FEED_SUPPLIER_ROLE");
+    bytes32 public constant VET_ROLE           = keccak256("VET_ROLE");
+    bytes32 public constant CERTIFIER_ROLE     = keccak256("CERTIFIER_ROLE");
+
+    enum Kind   { MILK_LOT, TANK, PRODUCT, FEED_LOT }
+    enum Status { Pending, Active, Rejected, Consumed, Quarantined, Recalled }
+    enum Action {
+        Delivered, TestPassed, TestFailed, Pooled, HandoverInitiated,
+        HandoverAccepted, TemperatureBreach, Produced, Recalled, FeedProduced, FeedUsed
+    }
+
+    struct Batch {
+        uint256 id;
+        Kind kind;
+        Status status;
+        string productType;       // RAW_MILK, YOGURT, CHEESE, BUTTER, or the feed type
+        uint256 quantity;         // litres (milk, tanks), units (products), kg (feed)
+        uint256 remaining;        // litres left in a tank
+        address creator;
+        address custodian;        // who holds it now
+        address pendingCustodian; // receiver of a handover in progress
+        bytes32 qualityHash;      // hash of the lab report
+        uint256 createdAt;
+        uint256 expiry;           // products only
+        uint256[] parents;
+        uint256[] children;
+    }
+
+    struct Record {
+        Action action;
+        address actor;
+        uint256 timestamp;
+        bytes32 data;
+    }
+
+    uint256 public batchCount;
+    mapping(uint256 => Batch) private batches;
+    mapping(uint256 => Record[]) private histories;
+    mapping(address => bytes32) public farmCertificate;
+
+    mapping(address => bool) public isModule;
+    bool public modulesLocked;
+
+    event ModulesRegistered(address[] modules);
+    event BatchCreated(uint256 indexed id, Kind kind, string productType, uint256 quantity, address indexed creator);
+    event StatusChanged(uint256 indexed id, Status status);
+    event CustodyChanged(uint256 indexed id, address indexed from, address indexed to);
+    event FarmCertified(address indexed farmer, bytes32 certHash);
+
+    error NotAModule(address caller);
+    error ModulesAlreadyLocked();
+    error UnknownBatch(uint256 id);
+    error InvalidInput();
+
+    constructor(address admin) {
+        _grantRole(DEFAULT_ADMIN_ROLE, admin);
+    }
+
+    /// Registers the business contracts once. After that, no other account can write.
+    function registerModules(address[] calldata modules) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        if (modulesLocked) revert ModulesAlreadyLocked();
+        for (uint256 i = 0; i < modules.length; i++) {
+            if (modules[i] == address(0)) revert InvalidInput();
+            isModule[modules[i]] = true;
+        }
+        modulesLocked = true;
+        emit ModulesRegistered(modules);
+    }
+
+    /// Audit fix T2: the admin cannot give itself an operational role.
+    function grantRole(bytes32 role, address account) public override {
+        if (role != DEFAULT_ADMIN_ROLE && hasRole(DEFAULT_ADMIN_ROLE, account)) revert InvalidInput();
+        super.grantRole(role, account);
+    }
+
+    modifier onlyModule() {
+        if (!isModule[msg.sender]) revert NotAModule(msg.sender);
+        _;
+    }
+
+    modifier exists(uint256 id) {
+        if (id == 0 || id > batchCount) revert UnknownBatch(id);
+        _;
+    }
+
+    // ---------------------------------------------------------------- writes (modules only)
+    function setFarmCertificate(address farmer, bytes32 certHash) external onlyModule {
+        farmCertificate[farmer] = certHash;
+        emit FarmCertified(farmer, certHash);
+    }
+
+    function createBatch(Kind kind, string calldata productType, uint256 quantity, uint256 expiry, address creator)
+        external onlyModule returns (uint256 id)
+    {
+        id = ++batchCount;
+        Batch storage b = batches[id];
+        b.id = id;
+        b.kind = kind;
+        b.status = Status.Active;
+        b.productType = productType;
+        b.quantity = quantity;
+        b.creator = creator;
+        b.custodian = creator;
+        b.createdAt = block.timestamp;
+        b.expiry = expiry;
+        emit BatchCreated(id, kind, productType, quantity, creator);
+    }
+
+    function setStatus(uint256 id, Status s) external onlyModule exists(id) {
+        batches[id].status = s;
+        emit StatusChanged(id, s);
+    }
+
+    function setCustodian(uint256 id, address to) external onlyModule exists(id) {
+        address from = batches[id].custodian;
+        batches[id].custodian = to;
+        batches[id].pendingCustodian = address(0);
+        emit CustodyChanged(id, from, to);
+    }
+
+    function setPendingCustodian(uint256 id, address to) external onlyModule exists(id) {
+        batches[id].pendingCustodian = to;
+    }
+
+    function setQualityHash(uint256 id, bytes32 h) external onlyModule exists(id) {
+        batches[id].qualityHash = h;
+    }
+
+    function setRemaining(uint256 id, uint256 litres) external onlyModule exists(id) {
+        batches[id].remaining = litres;
+    }
+
+    function link(uint256 parentId, uint256 childId) external onlyModule exists(parentId) exists(childId) {
+        batches[childId].parents.push(parentId);
+        batches[parentId].children.push(childId);
+    }
+
+    function log(uint256 id, Action a, address actor, bytes32 data) external onlyModule exists(id) {
+        histories[id].push(Record(a, actor, block.timestamp, data));
+    }
+
+    // ---------------------------------------------------------------- reads (anyone)
+    function getBatch(uint256 id) external view exists(id) returns (Batch memory) {
+        return batches[id];
+    }
+
+    function getHistory(uint256 id) external view exists(id) returns (Record[] memory) {
+        return histories[id];
+    }
+
+    /// The batch and everything made from it.
+    function traceForward(uint256 rootId) public view exists(rootId) returns (uint256[] memory) {
+        return _walk(rootId, true);
+    }
+
+    /// The batch and everything it was made from.
+    function traceBack(uint256 rootId) public view exists(rootId) returns (uint256[] memory) {
+        return _walk(rootId, false);
+    }
+
+    function _walk(uint256 rootId, bool forward) internal view returns (uint256[] memory out) {
+        uint256 n = batchCount;
+        bool[] memory seen = new bool[](n + 1);
+        uint256[] memory stack = new uint256[](n);
+        uint256[] memory result = new uint256[](n);
+        uint256 sp;
+        uint256 count;
+
+        stack[sp++] = rootId;
+        seen[rootId] = true;
+        while (sp > 0) {
+            uint256 cur = stack[--sp];
+            result[count++] = cur;
+            uint256[] storage next = forward ? batches[cur].children : batches[cur].parents;
+            for (uint256 i = 0; i < next.length; i++) {
+                uint256 nx = next[i];
+                if (!seen[nx]) {
+                    seen[nx] = true;
+                    stack[sp++] = nx;
+                }
+            }
+        }
+        out = new uint256[](count);
+        for (uint256 i = 0; i < count; i++) out[i] = result[i];
+    }
+}
+
+```
+
+===== DairyModule.sol =====
+```solidity
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import "./DairyRegistry.sol";
+
+/// Common base of the business contracts: link to the registry, role check, errors.
+abstract contract DairyModule {
+    DairyRegistry public immutable registry;
+
+    error AccessControlUnauthorizedAccount(address account, bytes32 neededRole);
+    error NotCustodian(uint256 id);
+    error NotPendingReceiver(uint256 id);
+    error InvalidStatus(uint256 id, DairyRegistry.Status current);
+    error WrongKind(uint256 id);
+    error FarmNotCertified(address farmer);
+    error ReceiverNotParticipant(address to);
+    error HandoverInProgress(uint256 id);
+    error InsufficientMilk(uint256 tankId, uint256 requested, uint256 remaining);
+    error BatchExpired(uint256 id);
+    error InvalidInput();
+
+    constructor(DairyRegistry _registry) {
+        registry = _registry;
+    }
+
+    modifier onlyRole(bytes32 role) {
+        if (!registry.hasRole(role, msg.sender)) revert AccessControlUnauthorizedAccount(msg.sender, role);
+        _;
+    }
+
+    modifier exists(uint256 id) {
+        if (id == 0 || id > registry.batchCount()) revert DairyRegistry.UnknownBatch(id);
+        _;
+    }
+
+    function _batch(uint256 id) internal view returns (DairyRegistry.Batch memory) {
+        return registry.getBatch(id);
+    }
+}
+
+```
+
+===== FarmHealth.sol =====
+```solidity
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import "./DairyModule.sol";
+
+/**
+ * @title S4 - FarmHealth
+ * @notice Herd registry, veterinary treatments (with withdrawal periods) and disease tests.
+ *         MilkCollection asks this contract whether a herd may deliver milk.
+ */
+contract FarmHealth is DairyModule {
+    enum RecordType { Treatment, DiseaseTest }
+
+    struct Herd {
+        uint256 id;
+        address farm;
+        uint256 animals;
+        string species;
+        uint256 withdrawalUntil; // no milk delivery before this time (antibiotic residues)
+        bool infected;           // set by a positive disease test
+        uint256 infectedSince;
+    }
+
+    struct HealthRecord {
+        RecordType recordType;
+        address vet;
+        uint256 timestamp;
+        bool positive;           // disease tests only
+        uint256 withdrawalDays;  // treatments only
+        bytes32 documentHash;    // prescription or lab report
+    }
+
+    uint256 public herdCount;
+    mapping(uint256 => Herd) private herds;
+    mapping(uint256 => HealthRecord[]) private records;
+
+    event HerdRegistered(uint256 indexed herdId, address indexed farm, uint256 animals, string species);
+    event TreatmentRecorded(uint256 indexed herdId, address indexed vet, uint256 withdrawalUntil, bytes32 prescriptionHash);
+    event DiseaseTestRecorded(uint256 indexed herdId, address indexed vet, bool positive, bytes32 reportHash);
+
+    error UnknownHerd(uint256 herdId);
+
+    constructor(DairyRegistry _registry) DairyModule(_registry) {}
+
+    modifier herdExists(uint256 herdId) {
+        if (herdId == 0 || herdId > herdCount) revert UnknownHerd(herdId);
+        _;
+    }
+
+    /// A certified farm registers one of its herds.
+    function registerHerd(uint256 animals, string calldata species)
+        external onlyRole(registry.FARMER_ROLE()) returns (uint256 herdId)
+    {
+        if (registry.farmCertificate(msg.sender) == bytes32(0)) revert FarmNotCertified(msg.sender);
+        if (animals == 0) revert InvalidInput();
+        herdId = ++herdCount;
+        herds[herdId] = Herd(herdId, msg.sender, animals, species, 0, false, 0);
+        emit HerdRegistered(herdId, msg.sender, animals, species);
+    }
+
+    /// A vet records an antibiotic treatment. Milk from the herd is refused until the
+    /// withdrawal period ends.
+    function recordTreatment(uint256 herdId, uint256 withdrawalDays, bytes32 prescriptionHash)
+        external onlyRole(registry.VET_ROLE()) herdExists(herdId)
+    {
+        if (prescriptionHash == bytes32(0)) revert InvalidInput();
+        uint256 until = block.timestamp + withdrawalDays * 1 days;
+        if (until > herds[herdId].withdrawalUntil) herds[herdId].withdrawalUntil = until;
+        records[herdId].push(HealthRecord(RecordType.Treatment, msg.sender, block.timestamp, false, withdrawalDays, prescriptionHash));
+        emit TreatmentRecorded(herdId, msg.sender, herds[herdId].withdrawalUntil, prescriptionHash);
+    }
+
+    /// A vet records a disease test. A positive test blocks the herd; a later negative
+    /// test clears it.
+    function recordDiseaseTest(uint256 herdId, bool positive, bytes32 reportHash)
+        external onlyRole(registry.VET_ROLE()) herdExists(herdId)
+    {
+        if (reportHash == bytes32(0)) revert InvalidInput();
+        Herd storage h = herds[herdId];
+        if (positive && !h.infected) h.infectedSince = block.timestamp;
+        h.infected = positive;
+        records[herdId].push(HealthRecord(RecordType.DiseaseTest, msg.sender, block.timestamp, positive, 0, reportHash));
+        emit DiseaseTestRecorded(herdId, msg.sender, positive, reportHash);
+    }
+
+    function getHerd(uint256 herdId) external view herdExists(herdId) returns (Herd memory) {
+        return herds[herdId];
+    }
+
+    function getHealthRecords(uint256 herdId) external view herdExists(herdId) returns (HealthRecord[] memory) {
+        return records[herdId];
+    }
+}
+
+```
+
+===== FeedSupply.sol =====
+```solidity
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import "./DairyModule.sol";
+
+/**
+ * @title S5 - FeedSupply
+ * @notice A feed supplier registers each feed lot with the hash of its lab analysis.
+ *         The lot is then delivered to a farm with a ColdChain handover, and the farm
+ *         names the feed lots it used when it delivers milk.
+ */
+contract FeedSupply is DairyModule {
+    constructor(DairyRegistry _registry) DairyModule(_registry) {}
+
+    function produceFeedLot(uint256 kg, string calldata feedType, bytes32 analysisHash)
+        external onlyRole(registry.FEED_SUPPLIER_ROLE()) returns (uint256 id)
+    {
+        if (kg == 0 || analysisHash == bytes32(0)) revert InvalidInput();
+        id = registry.createBatch(DairyRegistry.Kind.FEED_LOT, feedType, kg, 0, msg.sender);
+        registry.setQualityHash(id, analysisHash);
+        registry.log(id, DairyRegistry.Action.FeedProduced, msg.sender, analysisHash);
+    }
+}
+
+```

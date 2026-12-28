@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DairyChain – Demo dashboard</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="logo">DairyChain <span>milk traceability on a shared blockchain</span></div>
+    <div class="spacer"></div>
+    <div><label for="actAs">Acting as</label><select id="actAs"></select></div>
+    <div class="clock" id="clock">—</div>
+    <button id="plus1">+1 day</button>
+    <button id="plus5">+5 days</button>
+    <button id="reset">Reset demo</button>
+  </header>
+
+  <main class="layout">
+    <section>
+      <div class="card" id="actions">Loading…</div>
+    </section>
+    <section class="card">
+      <div class="tabs">
+        <button data-tab="ledger" class="on">Ledger</button>
+        <button data-tab="herds">Herds</button>
+        <button data-tab="contracts">Smart contracts</button>
+        <button data-tab="activity">Activity</button>
+      </div>
+      <div id="tab"></div>
+    </section>
+  </main>
+
+  <aside class="drawer" id="drawer"></aside>
+
+  <script src="vendor/ethers.umd.min.js"></script>
+  <script src="vendor/qrcode.js"></script>
+  <script src="common.js"></script>
+  <script src="dashboard.js"></script>
+</body>
+</html>

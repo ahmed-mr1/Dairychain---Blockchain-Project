@@ -6,7 +6,8 @@
     "compile": "hardhat compile",
     "test": "hardhat test",
     "demo": "hardhat run scripts/demo.js",
-    "kpi": "hardhat run scripts/kpi.js"
+    "kpi": "hardhat run scripts/kpi.js",
+    "web": "hardhat run scripts/web-server.js"
   },
   "license": "MIT",
   "devDependencies": {

@@ -1,0 +1,247 @@
+I found 11 problems: 2 High, 5 Medium and 4 Low. I compiled your code and ran each attack against it, and all of them work. I then applied the corrections below and re-ran the attacks: each is now blocked or, for stuck handovers, has a way out, and the normal flow still works. S3 (production/recall) wasn't in the file, so I couldn't check how it interacts with these.
+
+High
+H-1: Re-registering a herd erases its health status
+
+MilkCollection.deliverMilkLot (with FarmHealth.registerHerd)
+
+Threat: The infection and withdrawal checks apply to a herdId, but a farmer can create a new, clean herdId at any time without a vet.
+
+Scenario:
+
+A vet records a positive test on herd 1, so its deliveries revert with HerdInfected.
+The farmer calls registerHerd(50, "cow") for the same animals and gets herd 2.
+The farmer delivers the infected milk as herd 2, and it is accepted. The same trick bypasses an antibiotic withdrawal period.
+
+Fix: require a recent negative test, so a vet must examine every new herd. The 180 days is an example value.
+
+solidity
+uint256 public constant TEST_VALIDITY = 180 days;
+error HerdNotTested(uint256 herdId);
+
+// deliverMilkLot, after the withdrawal check
+if (!_hasValidNegativeTest(herdId)) revert HerdNotTested(herdId);
+
+function _hasValidNegativeTest(uint256 herdId) internal view returns (bool) {
+    FarmHealth.HealthRecord[] memory r = farmHealth.getHealthRecords(herdId);
+    for (uint256 i = r.length; i > 0; i--) {
+        if (r[i - 1].recordType == FarmHealth.RecordType.DiseaseTest) {
+            return !r[i - 1].positive && block.timestamp <= r[i - 1].timestamp + TEST_VALIDITY;
+        }
+    }
+    return false;
+}
+
+The vet must still recognise animals already registered under another ID. Linking herds to official ear-tag numbers would close that gap.
+
+H-2: Herd infection is not rechecked after delivery
+
+MilkCollection.recordQualityTest and poolIntoTank
+
+Threat: herd.infected is read only at delivery. A positive test recorded afterwards does not stop the milk from being accepted and pooled.
+
+Scenario:
+
+The farmer delivers lot 10.
+The vet then records a positive test on that herd.
+The centre, unaware, passes lot 10 and pools it, contaminating the whole tank.
+
+This would drop to Medium if S3 automatically recalls the herd's lots after a positive test.
+
+Fix:
+
+solidity
+function _requireHerdHealthy(uint256 lotId) internal view {
+    uint256 herdId = herdOfLot[lotId];
+    if (farmHealth.getHerd(herdId).infected) revert HerdInfected(herdId);
+}
+
+// recordQualityTest, before setQualityHash (a failed test can still be recorded)
+if (passed) _requireHerdHealthy(lotId);
+
+// poolIntoTank, in the first loop after the status check
+_requireHerdHealthy(lid);
+Medium
+M-1: The milk quantity is never verified
+
+MilkCollection.deliverMilkLot and recordQualityTest
+
+Threat: The farmer alone declares litres. The centre never confirms it, yet the value sets the tank's quantity and remaining.
+
+Scenario: A farm with 50 animals declares 1,000,000 litres and delivers 1,000. The centre passes the test and pools the lot. The tank now shows 999,000 litres that don't exist, which can cover undeclared milk or extra products.
+
+Fix: the centre enters its own measurement, and a plausibility cap applies per delivery. The cap value is an example.
+
+solidity
+uint256 public constant MAX_LITRES_PER_ANIMAL = 60;
+error QuantityMismatch(uint256 lotId, uint256 declared, uint256 measured);
+
+// deliverMilkLot
+if (litres > herd.animals * MAX_LITRES_PER_ANIMAL) revert InvalidInput();
+
+// recordQualityTest
+function recordQualityTest(uint256 lotId, bool passed, uint256 measuredLitres, bytes32 reportHash)
+// before setQualityHash
+if (passed && measuredLitres != b.quantity) revert QuantityMismatch(lotId, b.quantity, measuredLitres);
+
+The signature changes, so update the front end and tests. If small measurement differences are normal, allow a tolerance.
+
+M-2: Farmers can omit feed lots
+
+MilkCollection.deliverMilkLot
+
+Threat: feedLotIds may be empty, so the recalled-feed check is optional and the traceability link can be missing.
+
+Scenario: A farmer used feed lot 1, which has been recalled. Listing it would revert, so the farmer passes []. The delivery succeeds, and traceForward(1) never finds that milk.
+
+Fix:
+
+solidity
+if (feedLotIds.length == 0) revert InvalidInput();
+
+This is only a partial fix, because a farmer can still list a different valid lot. No contract can prove which feed was used, so this needs inspections. Grass-only herds would need an explicit "no feed" declaration.
+
+M-3: A handover cannot be cancelled or refused
+
+ColdChain.initiateHandover
+
+Threat: Once a receiver is named, only that receiver can move the batch forward. If they don't accept, the holder can neither cancel nor name someone else.
+
+Scenario: The centre names the wrong transporter, or one that never responds. Every new initiateHandover reverts with HandoverInProgress, so the batch is blocked. The holder's only remaining ColdChain action is to report a breach, which quarantines it permanently.
+
+Fix: let the holder cancel.
+
+solidity
+event HandoverCancelled(uint256 indexed id, address indexed by);
+
+function cancelHandover(uint256 id) external exists(id) {
+    DairyRegistry.Batch memory b = _batch(id);
+    if (b.custodian != msg.sender) revert NotCustodian(id);
+    if (b.status != DairyRegistry.Status.Active) revert InvalidStatus(id, b.status);
+    if (b.pendingCustodian == address(0)) revert InvalidInput();
+    registry.setPendingCustodian(id, address(0));
+    emit HandoverCancelled(id, msg.sender);
+}
+
+The Active check matters: without it, a farmer could remove the centre from a Pending milk lot.
+
+M-4: A receiver cannot report a breach without taking the blame
+
+ColdChain.reportTemperatureBreach and acceptHandover
+
+Threat: Since fix T4, only the holder can report a breach, and the holder is often the party responsible for it.
+
+Scenario: A transporter lets the milk reach 12 °C, says nothing, and starts the handover to the processor. The processor sees the problem but its report reverts with NotCustodian. It must either leave the batch blocked, or accept it and report a breach in its own name.
+
+Fix: let the receiver refuse with evidence. This doesn't quarantine the batch, so T4's protection against sabotage remains.
+
+solidity
+event HandoverRefused(uint256 indexed id, address indexed by, bytes32 reasonHash);
+
+function refuseHandover(uint256 id, bytes32 reasonHash) external exists(id) {
+    DairyRegistry.Batch memory b = _batch(id);
+    if (b.pendingCustodian != msg.sender) revert NotPendingReceiver(id);
+    if (b.status != DairyRegistry.Status.Active) revert InvalidStatus(id, b.status);
+    if (reasonHash == bytes32(0)) revert InvalidInput();
+    registry.setPendingCustodian(id, address(0));
+    emit HandoverRefused(id, msg.sender, reasonHash);
+}
+
+M-3 and M-4 only emit events. To show them in getHistory, append two values to the end of the Action enum and call registry.log.
+
+M-5: A farm certificate cannot be revoked
+
+MilkCollection.certifyFarm
+
+Threat: The function rejects a zero hash and nothing else clears a certificate, so certification is permanent.
+
+Scenario: An inspector finds serious hygiene violations. certifyFarm(farmer, 0) reverts, and the farm keeps delivering. The only way to stop it is for the admin to remove its role, although the admin is only meant to manage membership.
+
+Fix:
+
+solidity
+function revokeFarmCertificate(address farmer) external onlyRole(registry.INSPECTOR_ROLE()) {
+    if (registry.farmCertificate(farmer) == bytes32(0)) revert FarmNotCertified(farmer);
+    registry.setFarmCertificate(farmer, bytes32(0));
+}
+Low
+L-1: Batches can be used during a pending handover
+
+MilkCollection.poolIntoTank and deliverMilkLot
+
+Threat: Neither function checks pendingCustodian.
+
+Scenario: The centre starts handing lot 10 to a transporter, then pools it. The transporter may physically have the milk, but its acceptance reverts with InvalidStatus, and the same milk is counted in the tank. A farmer can likewise use a feed lot that is being handed over.
+
+Fix (apply together with M-3, or stuck lots also become unpoolable):
+
+solidity
+// poolIntoTank
+if (lot.pendingCustodian != address(0)) revert HandoverInProgress(lid);
+// deliverMilkLot, in the feed loop
+if (feed.pendingCustodian != address(0)) revert HandoverInProgress(fid);
+L-2: Receiver roles are too broad and not rechecked
+
+ColdChain.initiateHandover and acceptHandover
+
+Threat: Any participant can receive any kind of batch, and acceptance does not check that the receiver is still a member.
+
+Scenarios:
+
+The centre sends a raw-milk tank directly to a retailer, bypassing the processor.
+The admin expels a transporter after it was named, and it still accepts and becomes custodian.
+A farmer cannot return a feed lot to its supplier, because suppliers are missing from _isParticipant.
+
+Fix: replace _isParticipant. Adjust the table if your process allows other routes.
+
+solidity
+// initiateHandover
+if (!_canReceive(b.kind, to) || to == msg.sender) revert ReceiverNotParticipant(to);
+// acceptHandover
+if (!_canReceive(b.kind, msg.sender)) revert ReceiverNotParticipant(msg.sender);
+
+function _canReceive(DairyRegistry.Kind k, address a) internal view returns (bool) {
+    if (registry.hasRole(registry.TRANSPORTER_ROLE(), a)) return true;
+    if (k == DairyRegistry.Kind.FEED_LOT)
+        return registry.hasRole(registry.FARMER_ROLE(), a) || registry.hasRole(registry.FEED_SUPPLIER_ROLE(), a);
+    if (k == DairyRegistry.Kind.MILK_LOT)
+        return registry.hasRole(registry.CENTRE_ROLE(), a);
+    if (k == DairyRegistry.Kind.TANK)
+        return registry.hasRole(registry.CENTRE_ROLE(), a) || registry.hasRole(registry.PROCESSOR_ROLE(), a);
+    return registry.hasRole(registry.PROCESSOR_ROLE(), a) || registry.hasRole(registry.RETAILER_ROLE(), a);
+}
+L-3: Permanent quarantine requires no evidence
+
+ColdChain.reportTemperatureBreach
+
+Threat: evidenceHash can be zero, unlike every other report in the system, although the action cannot be undone.
+
+Scenario: A transporter holding a tank reports 2.0 °C with an empty hash. The tank is permanently quarantined with nothing to investigate.
+
+Fix:
+
+solidity
+if (evidenceHash == bytes32(0)) revert InvalidInput();
+L-4: One account can deliver milk to itself
+
+MilkCollection.deliverMilkLot
+
+Threat: Nothing prevents centre == msg.sender, whereas initiateHandover does block self-transfer.
+
+Scenario: The admin gives one company both the farmer and centre roles. It delivers to itself and passes its own quality test, so no independent party is involved.
+
+Fix:
+
+solidity
+if (centre == msg.sender) revert InvalidInput();
+Correctly protected
+Registry writes: only registered modules can write, and the module list is locked after one registration.
+Quality test: only the named centre can record it, and only once. acceptHandover cannot bypass it because the lot is Pending.
+Double use of milk: duplicates in one call are rejected (T1), and pooled lots become Consumed.
+Ownership: farmers can only use their own herds and feed lots, and centres can only pool lots they hold.
+Bad batches: rejected, quarantined and recalled batches cannot be pooled or handed over.
+Custody: a transfer needs both parties, and an expired batch cannot be accepted (T3).
+Breach sabotage: a receiver cannot quarantine a batch it doesn't hold (T4).
+Reentrancy and overflow: the only external calls go to fixed, trusted contracts, and Solidity 0.8 checks the arithmetic.
+
+Before deploying: registerModules works only once, so you can't add corrected modules to a live registry. If it is already deployed, you must redeploy the registry too.

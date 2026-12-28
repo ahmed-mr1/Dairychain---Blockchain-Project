@@ -4,48 +4,44 @@ pragma solidity ^0.8.24;
 import "@openzeppelin/contracts/access/AccessControl.sol";
 
 /**
- * @title DairyRegistry - the shared ledger of DairyChain
- * @notice Holds the ASSETS (batches), the participants' ROLES, the per-batch HISTORY and
- *         the LINEAGE links. It contains no business rules of its own: it can only be
- *         changed by the three business smart contracts (S1, S2, S3), registered once at
- *         deployment and then locked forever.
- *
- *   S1 MilkCollection   -> farm certification, milk deliveries, quality tests, pooling
- *   S2 ColdChain        -> custody handovers, temperature breaches
- *   S3 ProductionRecall -> production of product batches, recalls
- *
- *  Anyone can READ (getBatch, getHistory, traceBack, traceForward).
+ * @title DairyRegistry - shared ledger of DairyChain
+ * @notice Stores the batches (feed lots, milk lots, tanks, products), the roles of the
+ *         participants, the history of each batch and the links between batches.
+ *         Only the business contracts registered at deployment can write to it.
+ *         Anyone can read it.
  */
 contract DairyRegistry is AccessControl {
-    // ------------------------------------------------------------------ Roles
-    bytes32 public constant FARMER_ROLE      = keccak256("FARMER_ROLE");
-    bytes32 public constant CENTRE_ROLE      = keccak256("CENTRE_ROLE");      // collection centre
-    bytes32 public constant TRANSPORTER_ROLE = keccak256("TRANSPORTER_ROLE");
-    bytes32 public constant PROCESSOR_ROLE   = keccak256("PROCESSOR_ROLE");
-    bytes32 public constant RETAILER_ROLE    = keccak256("RETAILER_ROLE");
-    bytes32 public constant INSPECTOR_ROLE   = keccak256("INSPECTOR_ROLE");   // food-safety authority
+    // Roles
+    bytes32 public constant FARMER_ROLE        = keccak256("FARMER_ROLE");
+    bytes32 public constant CENTRE_ROLE        = keccak256("CENTRE_ROLE");
+    bytes32 public constant TRANSPORTER_ROLE   = keccak256("TRANSPORTER_ROLE");
+    bytes32 public constant PROCESSOR_ROLE     = keccak256("PROCESSOR_ROLE");
+    bytes32 public constant RETAILER_ROLE      = keccak256("RETAILER_ROLE");
+    bytes32 public constant INSPECTOR_ROLE     = keccak256("INSPECTOR_ROLE");
+    bytes32 public constant FEED_SUPPLIER_ROLE = keccak256("FEED_SUPPLIER_ROLE");
+    bytes32 public constant VET_ROLE           = keccak256("VET_ROLE");
+    bytes32 public constant CERTIFIER_ROLE     = keccak256("CERTIFIER_ROLE");
 
-    // ------------------------------------------------------------------ Types
-    enum Kind   { MILK_LOT, TANK, PRODUCT }
+    enum Kind   { MILK_LOT, TANK, PRODUCT, FEED_LOT }
     enum Status { Pending, Active, Rejected, Consumed, Quarantined, Recalled }
     enum Action {
         Delivered, TestPassed, TestFailed, Pooled, HandoverInitiated,
-        HandoverAccepted, TemperatureBreach, Produced, Recalled
+        HandoverAccepted, TemperatureBreach, Produced, Recalled, FeedProduced, FeedUsed
     }
 
     struct Batch {
         uint256 id;
         Kind kind;
         Status status;
-        string productType;       // "RAW_MILK", "YOGURT", "CHEESE", "BUTTER"...
-        uint256 quantity;         // litres for milk/tanks, units for products
-        uint256 remaining;        // litres still available (tanks only)
+        string productType;       // RAW_MILK, YOGURT, CHEESE, BUTTER, or the feed type
+        uint256 quantity;         // litres (milk, tanks), units (products), kg (feed)
+        uint256 remaining;        // litres left in a tank
         address creator;
-        address custodian;        // who physically holds it now
-        address pendingCustodian; // receiver of an in-progress handover (0 if none)
-        bytes32 qualityHash;      // hash of the lab report (document stays off-chain)
+        address custodian;        // who holds it now
+        address pendingCustodian; // receiver of a handover in progress
+        bytes32 qualityHash;      // hash of the lab report
         uint256 createdAt;
-        uint256 expiry;           // products only (0 = none)
+        uint256 expiry;           // products only
         uint256[] parents;
         uint256[] children;
     }
@@ -54,55 +50,51 @@ contract DairyRegistry is AccessControl {
         Action action;
         address actor;
         uint256 timestamp;
-        bytes32 data;             // hash of supporting evidence, or a small encoded value
+        bytes32 data;
     }
 
-    // ------------------------------------------------------------------ Storage (world state)
     uint256 public batchCount;
     mapping(uint256 => Batch) private batches;
     mapping(uint256 => Record[]) private histories;
     mapping(address => bytes32) public farmCertificate;
 
-    address public milkCollection;    // S1
-    address public coldChain;         // S2
-    address public productionRecall;  // S3
+    mapping(address => bool) public isModule;
     bool public modulesLocked;
 
-    // ------------------------------------------------------------------ Events
-    event ModulesRegistered(address milkCollection, address coldChain, address productionRecall);
+    event ModulesRegistered(address[] modules);
     event BatchCreated(uint256 indexed id, Kind kind, string productType, uint256 quantity, address indexed creator);
     event StatusChanged(uint256 indexed id, Status status);
     event CustodyChanged(uint256 indexed id, address indexed from, address indexed to);
     event FarmCertified(address indexed farmer, bytes32 certHash);
 
-    // ------------------------------------------------------------------ Errors
     error NotAModule(address caller);
     error ModulesAlreadyLocked();
     error UnknownBatch(uint256 id);
     error InvalidInput();
 
-    /// @param admin consortium governance account (in production: controlled jointly by the
-    ///        member companies, so no single company is in charge).
     constructor(address admin) {
         _grantRole(DEFAULT_ADMIN_ROLE, admin);
     }
 
-    /// Registers the three business smart contracts ONCE. After this, nobody (not even the
-    /// admin) can add another writer, so the admin cannot bypass the business rules.
-    function registerModules(address s1, address s2, address s3) external onlyRole(DEFAULT_ADMIN_ROLE) {
+    /// Registers the business contracts once. After that, no other account can write.
+    function registerModules(address[] calldata modules) external onlyRole(DEFAULT_ADMIN_ROLE) {
         if (modulesLocked) revert ModulesAlreadyLocked();
-        if (s1 == address(0) || s2 == address(0) || s3 == address(0)) revert InvalidInput();
-        milkCollection = s1;
-        coldChain = s2;
-        productionRecall = s3;
+        for (uint256 i = 0; i < modules.length; i++) {
+            if (modules[i] == address(0)) revert InvalidInput();
+            isModule[modules[i]] = true;
+        }
         modulesLocked = true;
-        emit ModulesRegistered(s1, s2, s3);
+        emit ModulesRegistered(modules);
+    }
+
+    /// Audit fix T2: the admin cannot give itself an operational role.
+    function grantRole(bytes32 role, address account) public override {
+        if (role != DEFAULT_ADMIN_ROLE && hasRole(DEFAULT_ADMIN_ROLE, account)) revert InvalidInput();
+        super.grantRole(role, account);
     }
 
     modifier onlyModule() {
-        if (msg.sender != milkCollection && msg.sender != coldChain && msg.sender != productionRecall) {
-            revert NotAModule(msg.sender);
-        }
+        if (!isModule[msg.sender]) revert NotAModule(msg.sender);
         _;
     }
 
@@ -111,7 +103,7 @@ contract DairyRegistry is AccessControl {
         _;
     }
 
-    // ================================================================== Writes (S1, S2, S3 only)
+    // ---------------------------------------------------------------- writes (modules only)
     function setFarmCertificate(address farmer, bytes32 certHash) external onlyModule {
         farmCertificate[farmer] = certHash;
         emit FarmCertified(farmer, certHash);
@@ -167,7 +159,7 @@ contract DairyRegistry is AccessControl {
         histories[id].push(Record(a, actor, block.timestamp, data));
     }
 
-    // ================================================================== Reads (anyone)
+    // ---------------------------------------------------------------- reads (anyone)
     function getBatch(uint256 id) external view exists(id) returns (Batch memory) {
         return batches[id];
     }
@@ -176,23 +168,23 @@ contract DairyRegistry is AccessControl {
         return histories[id];
     }
 
-    /// Root batch + all descendants (farm lot -> tanks -> products). Used for recalls.
+    /// The batch and everything made from it.
     function traceForward(uint256 rootId) public view exists(rootId) returns (uint256[] memory) {
         return _walk(rootId, true);
     }
 
-    /// Root batch + all ancestors (product -> tank -> farm lots). Used for provenance.
+    /// The batch and everything it was made from.
     function traceBack(uint256 rootId) public view exists(rootId) returns (uint256[] memory) {
         return _walk(rootId, false);
     }
 
-    /// Depth-first graph walk over children (forward) or parents (back).
     function _walk(uint256 rootId, bool forward) internal view returns (uint256[] memory out) {
         uint256 n = batchCount;
         bool[] memory seen = new bool[](n + 1);
         uint256[] memory stack = new uint256[](n);
         uint256[] memory result = new uint256[](n);
-        uint256 sp; uint256 count;
+        uint256 sp;
+        uint256 count;
 
         stack[sp++] = rootId;
         seen[rootId] = true;
@@ -202,7 +194,10 @@ contract DairyRegistry is AccessControl {
             uint256[] storage next = forward ? batches[cur].children : batches[cur].parents;
             for (uint256 i = 0; i < next.length; i++) {
                 uint256 nx = next[i];
-                if (!seen[nx]) { seen[nx] = true; stack[sp++] = nx; }
+                if (!seen[nx]) {
+                    seen[nx] = true;
+                    stack[sp++] = nx;
+                }
             }
         }
         out = new uint256[](count);

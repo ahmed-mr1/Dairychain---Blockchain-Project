@@ -1,7 +1,7 @@
 {
   "ruleEnforcement": {
-    "attempted": 13,
-    "blocked": 13,
+    "attempted": 18,
+    "blocked": 18,
     "rate": 1,
     "rows": [
       {
@@ -53,6 +53,26 @@
         "blocked": true
       },
       {
+        "attack": "Admin gives itself the inspector role (Registry)",
+        "blocked": true
+      },
+      {
+        "attack": "Farmer delivers milk during an antibiotic withdrawal (S1)",
+        "blocked": true
+      },
+      {
+        "attack": "Farmer declares a recalled feed lot (S1)",
+        "blocked": true
+      },
+      {
+        "attack": "Farmer delivers milk from another farm's herd (S1)",
+        "blocked": true
+      },
+      {
+        "attack": "Farmer records a vet treatment (S4)",
+        "blocked": true
+      },
+      {
         "attack": "Admin writes directly to the registry (Registry)",
         "blocked": true
       }
@@ -67,7 +87,7 @@
       "recalledWithLineage": 3,
       "recalledWithoutLineage": 15,
       "reduction": 0.8,
-      "recallGas": 646456
+      "recallGas": 640518
     },
     {
       "size": "medium",
@@ -77,7 +97,7 @@
       "recalledWithLineage": 4,
       "recalledWithoutLineage": 40,
       "reduction": 0.9,
-      "recallGas": 773124
+      "recallGas": 766792
     },
     {
       "size": "large",
@@ -87,30 +107,30 @@
       "recalledWithLineage": 5,
       "recalledWithoutLineage": 100,
       "reduction": 0.95,
-      "recallGas": 896882
+      "recallGas": 890156
     }
   ],
   "traceTime": [
     {
       "size": "small",
       "batches": 40,
-      "traceBackMs": 0.91334275,
-      "traceForwardMs": 0.8766164,
-      "historyMs": 0.7230216
+      "traceBackMs": 1.0464663,
+      "traceForwardMs": 1.3148127,
+      "historyMs": 1.3092374
     },
     {
       "size": "medium",
       "batches": 110,
-      "traceBackMs": 0.9102074,
-      "traceForwardMs": 0.90649215,
-      "historyMs": 1.2765494
+      "traceBackMs": 1.2540539000000002,
+      "traceForwardMs": 1.12229255,
+      "historyMs": 1.73570865
     },
     {
       "size": "large",
       "batches": 240,
-      "traceBackMs": 1.0248871,
-      "traceForwardMs": 0.87369505,
-      "historyMs": 0.9772351499999999
+      "traceBackMs": 1.78632205,
+      "traceForwardMs": 1.13451965,
+      "historyMs": 0.7281529
     }
   ],
   "completeness": {
@@ -120,21 +140,26 @@
     "rate": 1
   },
   "gas": {
-    "S1 deliverMilkLot": 318855,
-    "S1 recordQualityTest": 189670,
-    "S1 poolIntoTank (2 lots)": 695025,
-    "S2 initiateHandover": 173201,
-    "S2 acceptHandover": 147925,
-    "S3 produceProductBatch": 519669,
-    "S3 triggerRecall (4 batches)": 400045,
-    "S2 reportTemperatureBreach": 149798,
-    "(deployment of the 4 contracts, once)": 5573285
+    "S5 produceFeedLot": 329389,
+    "S1 deliverMilkLot (1 feed lot)": 556992,
+    "S1 recordQualityTest": 192073,
+    "S1 poolIntoTank (2 lots)": 700149,
+    "S2 initiateHandover": 174715,
+    "S2 acceptHandover": 145785,
+    "S3 produceProductBatch": 514359,
+    "S3 triggerRecall (feed lot -> 5 batches)": 638174,
+    "S4 registerHerd": 135353,
+    "S4 recordTreatment": 168820,
+    "S4 recordDiseaseTest": 111673,
+    "S6 issueCertificate": 98153,
+    "S2 reportTemperatureBreach": 147515,
+    "(deployment of the 7 contracts, once)": 8422247
   },
   "throughput": {
     "transactions": 200,
-    "totalMs": 452.885115,
-    "txPerSecond": 441.6131009295812,
-    "avgLatencyMs": 2.2644255749999997
+    "totalMs": 605.581458,
+    "txPerSecond": 330.261102545184,
+    "avgLatencyMs": 3.02790729
   },
   "insider": {
     "centralized": {
@@ -145,8 +170,8 @@
     "blockchain": {
       "attempts": 4,
       "blocked": 4,
-      "roleAbuseVisibleToAll": true,
-      "roleGrantsLogged": 5
+      "selfGrantsBlocked": 4,
+      "roleGrantsLogged": 1
     }
   }
 }
